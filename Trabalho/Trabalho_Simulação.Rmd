@@ -1,0 +1,410 @@
+---
+title: "Código do trabalho de Simulação: MBG e modelo de Heston"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.width = 9, fig.height = 4,
+                      message = FALSE, warning = FALSE)
+```
+
+Este documento acompanha o relatório e serve para **explicar o código**
+
+O trabalho tem três partes, que devem ser executadas **por ordem**, porque cada uma usa variáveis criadas nas anteriores:
+
+- **Parte A:** simular o MBG e o Heston com parâmetros escolhidos por nós.
+- **Parte B:** descarregar preços reais da Apple, estimar os parâmetros, simular com eles e comparar com a realidade.
+
+**Para compilar:** é preciso o pacote `quantmod` (`install.packages("quantmod")`). Na primeira execução, os dados da Apple são descarregados e guardados em `dados_aapl.csv`, na mesma pasta deste ficheiro.
+
+---
+
+# Parte A: simulação com parâmetros escolhidos
+
+## A.1 Parâmetros gerais
+
+Simulamos 1 ano de preços (252 dias úteis), dividido em passos diários de tamanho `dt`. Cada trajetória é uma "história" possível do preço, e simulamos `M = 1000` histórias. O `set.seed` fixa os números aleatórios, para os resultados serem sempre os mesmos.
+
+```{r parametros}
+set.seed(123)
+
+S0 <- 100         #Preço inicial da ação
+T_max <- 1        #Horizonte temporal (1 ano)
+N <- 252          #Número de passos (252 dias úteis)
+dt <- T_max / N
+M <- 1000         #Número de trajetórias simuladas
+```
+
+## A.2 Simulação do MBG
+
+Em cada dia, o preço novo é o preço de ontem multiplicado por um fator que tem uma parte certa (a tendência, `mu`) e uma parte aleatória (o choque, escalado por `sigma`). Usa a solução exata do modelo, por isso não há erro de aproximação. Todas as trajetórias avançam ao mesmo tempo: cada linha da matriz é uma trajetória e cada coluna é um dia.
+
+```{r mbg}
+mu <- 0.08        #Drift
+sigma <- 0.2      #Volatilidade constante
+
+S_mbg <- matrix(0, nrow = M, ncol = N+1)   #cada linha = uma trajetória
+S_mbg[, 1] <- S0
+
+for(k in 1:N) {
+  z1 <- rnorm(M)   #um choque aleatório por trajetória
+  S_mbg[, k+1] <- S_mbg[, k] * exp((mu - 0.5 * sigma^2) * dt + sigma * sqrt(dt) * z1)
+}
+```
+
+## A.3 Simulação do Heston
+
+No Heston a volatilidade também evolui. Por isso há duas matrizes: uma para o preço (`S_heston`) e outra para a variância (`v_heston`). Parâmetros novos:
+
+- `v0`: variância inicial;
+- `kappa`: velocidade com que a variância volta ao seu nível normal;
+- `theta`: esse nível normal (variância de longo prazo);
+- `xi`: o quanto a variância oscila de forma aleatória;
+- `rho`: correlação entre os choques do preço e da variância (negativa = quando o preço cai, a variância tende a subir).
+
+Como a equação da variância não tem solução exata simples, aproximamo-la dia a dia (esquema de Euler). Isso pode dar variâncias ligeiramente negativas por acaso, por isso nas contas usamos `v_pos`, que é a variância com os valores negativos trocados por zero.
+
+```{r heston}
+v0 <- 0.04        #Variância inicial (equivale a volatilidade inicial de 20%)
+kappa <- 2.0      #Velocidade de reversão à média da variância
+theta <- 0.04     #Variância de longo prazo
+xi <- 0.30        #vol-of-vol (volatilidade da volatilidade)
+rho <- -0.70      #Correlação (negativa capta o efeito da alavancagem)
+
+S_heston <- matrix(0, nrow = M, ncol = N+1)
+v_heston <- matrix(0, nrow = M, ncol = N+1)
+S_heston[, 1] <- S0
+v_heston[, 1] <- v0
+
+for(k in 1:N) {
+  #Sorteia dois números, um para o preço outro para a variância
+  z1 <- rnorm(M)
+  z2 <- rnorm(M)
+  #Liga-os com a correlação
+  eps1 <- z1
+  eps2 <- rho * z1 + sqrt(1 - rho^2) * z2
+
+  #Garante que a variância usada nas contas não é negativa
+  v_pos <- pmax(v_heston[, k], 0)
+  #Atualiza a variância
+  v_heston[, k+1] <- v_heston[, k] + kappa * (theta - v_pos) * dt + xi * sqrt(v_pos * dt) * eps2
+  #Atualiza o preço
+  S_heston[, k+1] <- S_heston[, k] * exp((mu - 0.5 * v_pos) * dt + sqrt(v_pos * dt) * eps1)
+}
+```
+
+A linha `eps2 <- rho * z1 + sqrt(1 - rho^2) * z2` mistura os dois sorteios para que `eps2` fique com correlação `rho` em relação a `eps1`.
+
+## A.4 Análise das simulações
+
+**Trajetórias.** Desenha as primeiras 20 trajetórias de cada modelo.
+
+```{r trajetorias_sim}
+par(mfrow = c(1, 2))
+matplot(0:N * dt, t(S_mbg[1:20, ]), type = "l", lty = 1, main = "MBG", xlab = "t", ylab = "S")
+matplot(0:N * dt, t(S_heston[1:20, ]), type = "l", lty = 1, main = "Heston", xlab = "t", ylab = "S")
+par(mfrow = c(1, 1))
+```
+
+**Retornos, curtose e assimetria.** O log-retorno diário é a variação relativa do preço de um dia para o seguinte. A curtose mede o peso das caudas (3 é o valor da normal, acima de 3 há mais dias extremos) e a assimetria mede se as subidas e as quedas fortes são equilibradas (0 é simétrico). As funções ignoram valores inválidos.
+
+```{r retornos_sim}
+r_mbg <- log(S_mbg[, -1]) - log(S_mbg[, -(N + 1)])
+r_hes <- log(S_heston[, -1]) - log(S_heston[, -(N + 1)])
+
+#Funções de curtose e assimetria
+curtose <- function(x) {
+  x <- as.vector(x)
+  x <- x[is.finite(x)]
+  m <- mean(x)
+  mean((x - m)^4) / mean((x - m)^2)^2
+}
+
+assim <- function(x) {
+  x <- as.vector(x)
+  x <- x[is.finite(x)]
+  m <- mean(x)
+  mean((x - m)^3) / mean((x - m)^2)^1.5
+}
+
+print(c(MBG = curtose(r_mbg), Heston = curtose(r_hes)))
+print(c(MBG = assim(r_mbg), Heston = assim(r_hes)))
+```
+
+**QQ-plots do retorno final.** Comparam a distribuição do retorno ao fim de um ano com a de uma normal: se os pontos seguem a reta, é normal.
+
+```{r qq}
+par(mfrow = c(1, 2))
+qqnorm(log(S_mbg[, N+1] / S0), main = "MBG"); qqline(log(S_mbg[, N+1] / S0))
+qqnorm(log(S_heston[, N+1] / S0), main = "Heston"); qqline(log(S_heston[, N+1] / S0))
+par(mfrow = c(1, 1))
+```
+
+**Efeito de alavancagem.** Correlação entre os retornos e as variações da variância no Heston. Deve ficar perto de `rho`. É um teste de que o código gera a correlação pretendida.
+
+```{r alavancagem_sim}
+dv_hes <- v_heston[, -1] - v_heston[, -(N + 1)]
+cor(as.vector(r_hes), as.vector(dv_hes))
+```
+
+**Verificação do valor esperado.** A média dos preços finais deve ficar perto de `S0 * exp(mu * T_max)` nos dois modelos (com algum erro de Monte Carlo).
+
+```{r valor_esperado}
+c(teorico = S0 * exp(mu * T_max),
+  MBG     = mean(S_mbg[, N+1]),
+  Heston  = mean(S_heston[, N+1]))
+```
+
+---
+
+# Parte B: dados reais (Apple)
+
+## B.1 Descarregar os dados
+
+Os preços vêm do Yahoo Finance através do `quantmod` (`getSymbols`). Usa-se o preço de fecho ajustado (`Ad`), que já tem em conta dividendos e *splits*. Na primeira execução os dados são guardados em `dados_aapl.csv`, e nas seguintes são lidos desse ficheiro. Assim o trabalho não depende da internet e os resultados não mudam.
+
+```{r dados}
+library(quantmod)
+
+ticker   <- "AAPL"
+ficheiro <- "dados_aapl.csv"
+
+if (file.exists(ficheiro)) {
+  dados  <- read.csv(ficheiro)
+  datas  <- as.Date(dados$data)
+  S_real <- dados$preco
+} else {
+  precos <- getSymbols(ticker, src = "yahoo",
+                       from = "2021-12-01", to = "2026-12-01",
+                       auto.assign = FALSE)
+  S_xts  <- Ad(precos)
+  S_real <- as.numeric(S_xts)
+  datas  <- index(S_xts)
+  write.csv(data.frame(data = datas, preco = S_real), ficheiro, row.names = FALSE)
+}
+
+#Log-retornos diários
+r_real <- diff(log(S_real))
+dt <- 1/252
+
+#Número de retornos diários reais
+N_real <- length(r_real)
+
+plot(datas, S_real, type = "l", main = "Preço de ações Apple", xlab = "", ylab = "Preço")
+```
+
+## B.2 Olhar para os dados reais (sem modelo)
+
+**Volatilidade móvel.** Em cada dia, o desvio-padrão dos últimos 21 retornos, multiplicado para ficar em base anual (`/ sqrt(dt)`). A linha tracejada é a volatilidade média de todo o período, que é o único valor que o MBG consegue usar.
+
+```{r vol_movel}
+vol_movel <- function(r, janela = 21) {
+  sapply(janela:length(r), function(i) sd(r[(i - janela + 1):i]) / sqrt(dt))
+}
+vol_real <- vol_movel(r_real)
+
+plot(datas[-1][21:N_real], vol_real, type = "l",
+     main = "Volatilidade móvel da Apple (21 dias)",
+     xlab = "", ylab = "Volatilidade anual")
+abline(h = sd(r_real) / sqrt(dt), lty = 2)
+```
+
+**Autocorrelação.** A ACF dos retornos mostra se o retorno de hoje se relaciona com os dos dias anteriores. A ACF dos retornos ao quadrado (que medem quão agitado foi cada dia) mostra se dias agitados vêm em sequência (*clustering* de volatilidade). Barras fora das linhas azuis são significativas.
+
+```{r acf_real}
+par(mfrow = c(1, 2))
+acf(r_real, main = "ACF dos retornos")
+acf(r_real^2, main = "ACF dos retornos ao quadrado")
+par(mfrow = c(1, 1))
+```
+
+**Curtose e assimetria dos dados reais.**
+
+```{r fatos_reais}
+c(curtose = curtose(r_real), assimetria = assim(r_real))
+```
+
+## B.3 Estimar os parâmetros
+
+**MBG.** `sigma` e `mu` saem diretamente dos retornos.
+
+```{r est_mbg}
+sigma_hat <- sd(r_real) / sqrt(dt)
+mu_hat    <- mean(r_real) / dt + 0.5 * sigma_hat^2
+c(sigma = sigma_hat, mu = mu_hat)
+```
+
+**Variância realizada.** No Heston, a variância não se observa. Como substituto, dividimos os retornos em blocos de 21 dias (cerca de um mês) que não se sobrepõem, e em cada bloco somamos os quadrados dos retornos e dividimos pelo tempo. Obtemos assim uma série de variâncias mensais (`v_real`) e os retornos de cada mês (`ret_bloco`). A matriz `r_mat` tem um mês em cada coluna.
+
+```{r var_realizada}
+bloco <- 21
+n_b   <- floor(N_real / bloco)
+r_mat <- matrix(r_real[1:(n_b * bloco)], nrow = bloco)   #cada coluna = 1 mês
+D     <- bloco * dt
+
+v_real    <- colSums(r_mat^2) / D   #variância anualizada de cada mês
+ret_bloco <- colSums(r_mat)         #retorno de cada mês
+
+plot(v_real, type = "l", main = "Variância realizada mensal",
+     xlab = "Mês", ylab = "Variância anualizada")
+abline(h = mean(v_real), lty = 2)
+
+#Verificação: devem ser valores parecidos
+c(sigma_hat_2 = sigma_hat^2, media_v_real = mean(v_real))
+```
+
+**Parâmetros do Heston.** Fazemos uma regressão da variância de cada mês sobre a do mês anterior. O declive `b` diz quanto da variância se mantém de um mês para o outro, e daí saem os parâmetros: `kappa` vem de `b`, `theta` é o nível para onde a variância tende, `xi` vem da parte da variância que a regressão não explica, e `rho` vem da covariância entre o retorno do mês e a variação da variância. 
+
+```{r est_heston}
+#Regressão: variância do mês seguinte em função da variância deste mês
+x   <- v_real[-n_b]    #variância dos meses 1 a n-1
+y   <- v_real[-1]      #variância dos meses 2 a n
+fit <- lm(y ~ x)
+summary(fit)
+
+a <- unname(coef(fit)[1])
+b <- unname(coef(fit)[2])
+b          #tem de ficar entre 0 e 1
+
+kappa_hat <- -log(b) / D                                      #velocidade de reversão
+theta_hat <- a / (1 - b)                                      #variância de longo prazo
+xi_hat    <- sqrt(var(residuals(fit)) / (mean(v_real) * D))   #vol-of-vol
+
+#Alavancagem
+rho_hat <- 2 * cov(ret_bloco[-1], diff(v_real)) / (xi_hat * mean(v_real) * D)
+rho_hat <- max(min(rho_hat, 0.99), -0.99)
+
+parametros <- c(sigma = sigma_hat, mu = mu_hat, kappa = kappa_hat,
+                theta = theta_hat, xi = xi_hat, rho = rho_hat)
+print(round(parametros, 4))
+
+#Condição de Feller: 2*kappa*theta > xi^2 ?
+c(feller_esq = 2 * kappa_hat * theta_hat, feller_dir = xi_hat^2)
+```
+
+## B.4 Simular com os parâmetros estimados
+
+As simulações da Parte A passam a funções (`sim_mbg` e `sim_heston`), com o mesmo código, para as podermos reutilizar com outros parâmetros. A de Heston devolve o preço e a variância.
+
+```{r funcoes_sim}
+sim_mbg <- function(S0, mu, sigma, N, M) {
+  S <- matrix(0, nrow = M, ncol = N + 1)
+  S[, 1] <- S0
+  for (k in 1:N) {
+    z <- rnorm(M)
+    S[, k + 1] <- S[, k] * exp((mu - 0.5 * sigma^2) * dt + sigma * sqrt(dt) * z)
+  }
+  S
+}
+
+sim_heston <- function(S0, v0, mu, kappa, theta, xi, rho, N, M) {
+  S <- matrix(0, nrow = M, ncol = N + 1)
+  v <- matrix(0, nrow = M, ncol = N + 1)
+  S[, 1] <- S0
+  v[, 1] <- v0
+  for (k in 1:N) {
+    z1 <- rnorm(M)
+    z2 <- rnorm(M)
+    eps1 <- z1
+    eps2 <- rho * z1 + sqrt(1 - rho^2) * z2
+    v_pos <- pmax(v[, k], 0)
+    v[, k + 1] <- v[, k] + kappa * (theta - v_pos) * dt + xi * sqrt(v_pos * dt) * eps2
+    S[, k + 1] <- S[, k] * exp((mu - 0.5 * v_pos) * dt + sqrt(v_pos * dt) * eps1)
+  }
+  list(S = S, v = v)
+}
+```
+
+Simulamos 1000 trajetórias de cada modelo, com a mesma duração dos dados reais, a começar no primeiro preço real e na primeira variância realizada. Depois calculamos os log-retornos simulados e fazemos três verificações: o tamanho da matriz, a ausência de valores inválidos, e se a volatilidade média é parecida nos três casos.
+
+```{r simular_cal}
+set.seed(123)
+M_cal   <- 1000
+S0_real <- S_real[1]
+v0_real <- v_real[1]
+
+S_mbg_cal <- sim_mbg(S0_real, mu_hat, sigma_hat, N_real, M_cal)
+sim_hes   <- sim_heston(S0_real, v0_real, mu_hat, kappa_hat, theta_hat, xi_hat, rho_hat, N_real, M_cal)
+S_hes_cal <- sim_hes$S
+
+#Log-retornos simulados
+r_mbg_cal <- log(S_mbg_cal[, -1]) - log(S_mbg_cal[, -(N_real + 1)])
+r_hes_cal <- log(S_hes_cal[, -1]) - log(S_hes_cal[, -(N_real + 1)])
+
+#Verificações
+dim(S_hes_cal)                       #deve ser 1000 x (N_real + 1)
+any(!is.finite(S_hes_cal))           #deve ser FALSE
+c(real   = sd(r_real) / sqrt(dt),
+  MBG    = sd(r_mbg_cal) / sqrt(dt),
+  Heston = sd(r_hes_cal) / sqrt(dt))
+```
+
+## B.5 Comparar real e simulado
+
+A função `fatos` calcula 4 medidas para uma série de retornos: curtose, assimetria, a autocorrelação de lag 1 dos retornos ao quadrado (`acf1_r2`, que mede o *clustering*) e a alavancagem (correlação entre o retorno de um mês e a variação da variância realizada). Aplicamo-la aos dados reais e a cada uma das 1000 simulações de cada modelo. A tabela compara o valor real com a média das simulações, e `ic` dá o intervalo 5%-95% das simulações, para vermos se o valor real cabe lá dentro.
+
+```{r comparacao}
+#Para uma série de retornos diários r, calcula 4 medidas
+fatos <- function(r, bloco = 21) {
+  n_b <- floor(length(r) / bloco)
+  r_b <- matrix(r[1:(n_b * bloco)], nrow = bloco)   #meses
+  rv  <- colSums(r_b^2) / (bloco * dt)              #variância realizada mensal
+  c(curtose     = curtose(r),
+    assimetria  = assim(r),
+    acf1_r2     = acf(r^2, plot = FALSE, lag.max = 1)$acf[2],
+    alavancagem = cor(colSums(r_b)[-1], diff(rv)))
+}
+
+f_real <- fatos(r_real)
+f_mbg  <- apply(r_mbg_cal, 1, fatos)   #uma coluna por trajetória simulada
+f_hes  <- apply(r_hes_cal, 1, fatos)
+
+#Tabela: valor real vs. média das simulações
+tabela <- cbind(Real   = f_real,
+                MBG    = rowMeans(f_mbg, na.rm = TRUE),
+                Heston = rowMeans(f_hes, na.rm = TRUE))
+knitr::kable(round(tabela, 3))
+
+#Intervalo 5%-95% das simulações de cada modelo
+ic <- function(f) apply(f, 1, quantile, probs = c(0.05, 0.95), na.rm = TRUE)
+cat("\nIntervalo 5%-95% (MBG):\n");    print(round(ic(f_mbg), 3))
+cat("\nIntervalo 5%-95% (Heston):\n"); print(round(ic(f_hes), 3))
+```
+
+## B.6 Gráficos
+
+**Leque de cenários.** Para cada dia, os quantis 5%, 50% e 95% das 1000 simulações (a faixa entre as tracejadas contém 90% dos cenários), com o preço real por cima, a vermelho.
+
+```{r leque}
+q_mbg <- apply(S_mbg_cal, 2, quantile, probs = c(0.05, 0.5, 0.95))
+q_hes <- apply(S_hes_cal, 2, quantile, probs = c(0.05, 0.5, 0.95))
+ylim  <- range(q_mbg, q_hes, S_real)
+
+par(mfrow = c(1, 2))
+matplot(datas, t(q_mbg), type = "l", lty = c(2, 1, 2), col = "blue",
+        ylim = ylim, main = "MBG vs. preço real", xlab = "", ylab = "Preço")
+lines(datas, S_real, col = "red", lwd = 2)
+
+matplot(datas, t(q_hes), type = "l", lty = c(2, 1, 2), col = "blue",
+        ylim = ylim, main = "Heston vs. preço real", xlab = "", ylab = "Preço")
+lines(datas, S_real, col = "red", lwd = 2)
+par(mfrow = c(1, 1))
+```
+
+**Volatilidade móvel real e simulada.** Mesma medida de B.2, agora aplicada a uma trajetória simulada de cada modelo, para comparar com a real.
+
+```{r vol_comparada}
+vol_mbg_cal <- vol_movel(r_mbg_cal[1, ])
+vol_hes_cal <- vol_movel(r_hes_cal[1, ])
+
+plot(vol_real, type = "l", lwd = 2, col = "red",
+     ylim = range(vol_real, vol_mbg_cal, vol_hes_cal),
+     main = "Volatilidade móvel (21 dias)", xlab = "Dias", ylab = "Volatilidade anualizada")
+lines(vol_mbg_cal, col = "darkgreen")
+lines(vol_hes_cal, col = "blue")
+legend("topright", legend = c("Real", "MBG", "Heston"),
+       col = c("red", "darkgreen", "blue"), lty = 1, lwd = c(2, 1, 1), bty = "n")
+```
